@@ -1,0 +1,27 @@
+# Build context = repo root (so we can reach resources/references.json.gz).
+# Build:  docker build -f solution/Dockerfile.api -t detecta-api .
+FROM rust:1.83-slim-bookworm AS builder
+WORKDIR /src
+ARG TARGETARCH
+
+COPY solution/Cargo.toml solution/Cargo.lock ./
+COPY solution/src ./src
+
+# On amd64 (the judge) enable AVX2/FMA; on arm64 (local dev) build portable.
+RUN set -eux; \
+    if [ "${TARGETARCH:-amd64}" = "amd64" ]; then export RUSTFLAGS="-C target-cpu=x86-64-v3"; fi; \
+    cargo build --release --bin fraud-api; \
+    cargo build --release --features tools --bin index-builder
+
+# Bake the index into the image at build time.
+COPY resources/references.json.gz /tmp/references.json.gz
+RUN /src/target/release/index-builder /tmp/references.json.gz /index.bin && rm /tmp/references.json.gz
+
+FROM gcr.io/distroless/cc-debian12
+COPY --from=builder /src/target/release/fraud-api /usr/local/bin/fraud-api
+COPY --from=builder /index.bin /index/index.bin
+ENV INDEX_PATH=/index/index.bin \
+    API_SOCKET_PREFIX=/sockets/api \
+    API_WORKERS=1 \
+    API_WARMUP_QUERIES=4096
+ENTRYPOINT ["/usr/local/bin/fraud-api"]

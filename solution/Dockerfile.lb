@@ -1,0 +1,12 @@
+# Build context = repo root.  docker build -f solution/Dockerfile.lb -t detecta-lb .
+FROM rust:1.83-slim-bookworm AS builder
+WORKDIR /src
+COPY solution/Cargo.toml solution/Cargo.lock ./
+COPY solution/src ./src
+RUN cargo build --release --bin lb
+
+FROM gcr.io/distroless/cc-debian12
+COPY --from=builder /src/target/release/lb /usr/local/bin/lb
+ENV LB_PORT=9999 \
+    API_SOCKETS=/sockets/api1-w0.sock,/sockets/api2-w0.sock
+ENTRYPOINT ["/usr/local/bin/lb"]

@@ -1,0 +1,50 @@
+[package]
+name = "detecta"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+
+[lib]
+name = "detecta"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fraud-api"
+path = "src/bin/fraud-api.rs"
+
+[[bin]]
+name = "lb"
+path = "src/bin/lb.rs"
+
+# Offline tools (build the index, validate correctness). Gated behind `tools`
+# so the production binaries never pull serde_json / flate2.
+[[bin]]
+name = "index-builder"
+path = "src/bin/index-builder.rs"
+required-features = ["tools"]
+
+[[bin]]
+name = "validate"
+path = "src/bin/validate.rs"
+required-features = ["tools"]
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+flate2 = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+default = []
+tools = ["dep:flate2", "dep:serde_json"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+
+[profile.release.package."*"]
+opt-level = 3

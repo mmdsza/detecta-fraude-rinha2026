@@ -1,0 +1,5 @@
+solution/target/
+resources/
+data-generator/
+*.bin
+*.json.gz

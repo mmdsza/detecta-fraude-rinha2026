@@ -1,0 +1,91 @@
+name: x86 AVX2 validate + benchmark
+
+# Runs on GitHub's x86_64 ubuntu runners (AVX2, native Linux) — a realistic
+# proxy for the judge (Mac Mini Late 2014 = Intel Haswell + AVX2 on Ubuntu).
+# Proves: AVX2 == scalar (0 disagreements), 0 detection errors vs a consistent
+# oracle, the AVX2 compute p99, and the real x86 k6 network p99.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  validate-and-bench:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: https://raw.githubusercontent.com/zanfranceschi/rinha-de-backend-2026/main
+      PAYLOADS: "50000"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show CPU (confirm AVX2)
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -o 'avx2' /proc/cpuinfo | head -1 || echo "NO AVX2 on this runner!"
+
+      - name: Fetch upstream data + generator + configs
+        run: |
+          set -eux
+          mkdir -p resources data-generator/cjson
+          for f in resources/references.json.gz resources/mcc_risk.json resources/normalization.json \
+                   data-generator/main.c data-generator/Makefile data-generator/cjson/cJSON.c data-generator/cjson/cJSON.h; do
+            curl -sSL -o "$f" "$UPSTREAM/$f"
+          done
+          gzip -dk resources/references.json.gz   # -> resources/references.json
+
+      - name: Build official generator (OpenMP) + make a consistent oracle
+        run: |
+          set -eux
+          ( cd data-generator && make )
+          ./data-generator/generate --reuse-refs --refs-in resources/references.json \
+            --payloads "$PAYLOADS" --payloads-seed 0 --payloads-out /tmp/test.json \
+            --fraud-ratio-payloads 0.6 --borderline-ratio 0.8 --randomize-payload-dates \
+            --norm-cfg resources/normalization.json --mcc-cfg resources/mcc_risk.json >/dev/null
+
+      - name: Build (AVX2) + validate (gates on AVX2==scalar and 0 errors)
+        working-directory: solution
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: |
+          set -eux
+          cargo build --release --features tools --bin index-builder --bin validate
+          ./target/release/index-builder ../resources/references.json.gz /tmp/index.bin
+          ./target/release/validate ../resources/references.json.gz /tmp/test.json --index /tmp/index.bin
+
+      - name: Unit tests
+        working-directory: solution
+        run: cargo test --release
+
+      - name: Bring up the stack (docker compose, AVX2 image, under limits)
+        run: |
+          set -eux
+          docker compose -f solution/docker-compose.yml up -d --build
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9999/ready || true)" = "200" ] && break
+            sleep 1
+          done
+          docker logs detecta-api1 2>&1 | tail -3 || true
+
+      - name: k6 load test at the official 1200 req/s peak
+        run: |
+          set -eux
+          python3 -c "import json;d=json.load(open('/tmp/test.json'))['entries'];open('/tmp/payloads.json','w').write(json.dumps([e['request'] for e in d[:8000]]))"
+          curl -sSL https://github.com/grafana/k6/releases/download/v0.52.0/k6-v0.52.0-linux-amd64.tar.gz | tar xz
+          K6=$(find . -name k6 -type f | head -1)
+          cat > /tmp/load.js <<'JS'
+          import http from 'k6/http';
+          import { SharedArray } from 'k6/data';
+          const bodies = new SharedArray('b', () => JSON.parse(open('/tmp/payloads.json')).map(p => JSON.stringify(p)));
+          export const options = {
+            scenarios: { load: { executor: 'ramping-arrival-rate', startRate: 50, timeUnit: '1s',
+              preAllocatedVUs: 150, maxVUs: 250, stages: [ {duration:'15s',target:1200}, {duration:'45s',target:1200} ] } },
+            summaryTrendStats: ['avg','p(50)','p(90)','p(99)','p(99.9)','max'],
+          };
+          const params = { headers: { 'Content-Type': 'application/json' } };
+          export default function () { http.post('http://localhost:9999/fraud-score', bodies[(Math.random()*bodies.length)|0], params); }
+          JS
+          "$K6" run /tmp/load.js
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f solution/docker-compose.yml down || true
