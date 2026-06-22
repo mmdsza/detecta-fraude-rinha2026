@@ -46,8 +46,26 @@ fn rd_u32(p: *const u8, off: usize) -> u32 {
     unsafe { std::ptr::read_unaligned(p.add(off) as *const u32) }
 }
 
+/// Where the index bytes actually live once `open` is done.
+enum Backing {
+    File(memmap2::Mmap),
+    #[cfg(target_os = "linux")]
+    Anon { ptr: *mut u8, len: usize },
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if let Backing::Anon { ptr, len } = self {
+            unsafe {
+                libc::munmap(*ptr as *mut libc::c_void, *len);
+            }
+        }
+    }
+}
+
 pub struct IndexReader {
-    _map: memmap2::Mmap,
+    _backing: Backing,
     base: *const u8,
     roots: [i32; NPART],
     nodes: *const u8,
@@ -56,10 +74,36 @@ pub struct IndexReader {
     n_points: u32,
     n_nodes: u32,
     simd: bool,
+    len: usize,
 }
 
 unsafe impl Send for IndexReader {}
 unsafe impl Sync for IndexReader {}
+
+/// Copy `len` bytes from a file mapping into anonymous, hugepage-backed,
+/// mlock'd memory so the random-access search hits ~no dTLB misses and never
+/// faults. Returns the new base pointer. Linux only.
+#[cfg(target_os = "linux")]
+unsafe fn to_hugepages(src: *const u8, len: usize) -> Option<(*mut u8, usize)> {
+    const HPAGE: usize = 2 * 1024 * 1024;
+    let alloc = (len + HPAGE - 1) & !(HPAGE - 1);
+    let p = libc::mmap(
+        std::ptr::null_mut(),
+        alloc,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p == libc::MAP_FAILED {
+        return None;
+    }
+    libc::madvise(p, alloc, libc::MADV_HUGEPAGE);
+    std::ptr::copy_nonoverlapping(src, p as *mut u8, len);
+    libc::mlock(p, alloc);
+    libc::mprotect(p, alloc, libc::PROT_READ);
+    Some((p as *mut u8, alloc))
+}
 
 impl IndexReader {
     pub fn open(path: &Path) -> std::io::Result<Self> {
@@ -89,6 +133,37 @@ impl IndexReader {
         if end != map.len() {
             return Err(inval("index size mismatch"));
         }
+        let len = map.len();
+
+        // Move the hot bytes into anonymous hugepages (default on; INDEX_HUGE=0
+        // to disable). Falls back to the file mapping with mlock if that fails.
+        let (backing, base): (Backing, *const u8) = {
+            #[cfg(target_os = "linux")]
+            {
+                let want_huge = std::env::var("INDEX_HUGE").ok().as_deref() != Some("0");
+                let huge = if want_huge {
+                    unsafe { to_hugepages(base, len) }
+                } else {
+                    None
+                };
+                match huge {
+                    Some((ptr, alen)) => (Backing::Anon { ptr, len: alen }, ptr as *const u8),
+                    None => {
+                        unsafe {
+                            let p = base as *mut libc::c_void;
+                            libc::madvise(p, len, libc::MADV_WILLNEED);
+                            libc::mlock(p, len);
+                        }
+                        (Backing::File(map), base)
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                (Backing::File(map), base)
+            }
+        };
+
         let nodes = unsafe { base.add(nodes_off) };
         let points = unsafe { base.add(points_off) as *const i16 };
         let labels = unsafe { base.add(labels_off) };
@@ -99,7 +174,7 @@ impl IndexReader {
         let simd = false;
 
         Ok(IndexReader {
-            _map: map,
+            _backing: backing,
             base,
             roots,
             nodes,
@@ -108,6 +183,7 @@ impl IndexReader {
             n_points,
             n_nodes,
             simd,
+            len,
         })
     }
 
@@ -129,7 +205,7 @@ impl IndexReader {
 
     /// Touch every page so the first real queries don't pay page faults.
     pub fn prefetch(&self) {
-        let len = self._map.len();
+        let len = self.len;
         let mut acc = 0u8;
         let mut i = 0;
         while i < len {

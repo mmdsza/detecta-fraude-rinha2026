@@ -8,6 +8,8 @@
 pub enum Req {
     /// GET /ready
     Ready,
+    /// GET /stats — our own server-side latency histogram (diagnostic).
+    Stats,
     /// POST /fraud-score — body is `[start, start+len)` within the input buffer.
     Fraud { body: usize, len: usize },
     /// Anything else.
@@ -21,6 +23,9 @@ pub fn parse(buf: &[u8]) -> Option<(Req, usize)> {
     let header_len = head_end + 4;
 
     if buf.len() >= 4 && &buf[0..4] == b"GET " {
+        if buf.len() >= 10 && &buf[4..10] == b"/stats" {
+            return Some((Req::Stats, header_len));
+        }
         return Some((Req::Ready, header_len));
     }
     if buf.len() >= 5 && &buf[0..5] == b"POST " {

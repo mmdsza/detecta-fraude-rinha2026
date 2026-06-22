@@ -4,6 +4,11 @@
 //!   - each client fd is a TCP connection (passed from the LB) we serve HTTP on,
 //!     keep-alive, until it closes.
 //! Linux only.
+//!
+//! The worker also records the *server-side* handling time of every request
+//! (parse + search + write, excluding network/epoll wakeup) into a microsecond
+//! histogram, exposed at `GET /stats`. That isolates how fast the code actually
+//! is from whatever the transport/scheduler adds on top.
 
 use crate::http::{self, Req, Responses};
 use crate::index::IndexReader;
@@ -11,30 +16,28 @@ use crate::net::*;
 use crate::parse::parse_payload;
 use crate::vectorize::vectorize_q;
 use std::path::Path;
+use std::time::Instant;
 
 const KIND_NONE: u8 = 0;
 const KIND_LISTENER: u8 = 1;
 const KIND_LBCONN: u8 = 2;
 const KIND_CLIENT: u8 = 3;
 
+const HBUCKETS: usize = 8192; // 1µs buckets [0, 8190], 8191 = overflow
+
 struct Slot {
     kind: u8,
     buf: Vec<u8>,
 }
-
 impl Slot {
     fn empty() -> Self {
-        Slot {
-            kind: KIND_NONE,
-            buf: Vec::new(),
-        }
+        Slot { kind: KIND_NONE, buf: Vec::new() }
     }
 }
 
 struct Slots {
     v: Vec<Slot>,
 }
-
 impl Slots {
     fn new() -> Self {
         Slots { v: Vec::new() }
@@ -60,15 +63,37 @@ impl Slots {
     }
 }
 
+struct Ctx<'a> {
+    ep: &'a Epoll,
+    slots: Slots,
+    rbuf: Vec<u8>,
+    hist: Vec<u64>,
+    index: &'a IndexReader,
+    responses: &'a Responses,
+    listener: Fd,
+}
+
 pub fn run_worker(sock_path: &Path, index: &IndexReader, responses: &Responses) -> std::io::Result<()> {
     let listener = unix_listener(sock_path)?;
     let ep = Epoll::new()?;
     ep.add(listener, EPOLLIN)?;
 
-    let mut slots = Slots::new();
-    slots.set_kind(listener, KIND_LISTENER);
+    let spin_us: u64 = std::env::var("EPOLL_SPIN_US")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
 
-    // Signal readiness for orchestration (the ready-file the compose waits on).
+    let mut ctx = Ctx {
+        ep: &ep,
+        slots: Slots::new(),
+        rbuf: vec![0u8; 64 * 1024],
+        hist: vec![0u64; HBUCKETS],
+        index,
+        responses,
+        listener,
+    };
+    ctx.slots.set_kind(listener, KIND_LISTENER);
+
     if let Some(parent) = sock_path.parent() {
         if let Some(stem) = sock_path.file_stem() {
             let _ = std::fs::write(parent.join(format!("{}.ready", stem.to_string_lossy())), b"1");
@@ -76,114 +101,178 @@ pub fn run_worker(sock_path: &Path, index: &IndexReader, responses: &Responses) 
     }
 
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 1024];
-    let mut rbuf = vec![0u8; 64 * 1024];
-
     loop {
         let n = ep.wait(&mut events, -1)?;
         for ev in &events[..n] {
-            let fd = ev.u64 as Fd;
-            match slots.kind(fd) {
-                KIND_LISTENER => {
-                    while let Ok(Some(c)) = accept(listener) {
-                        let _ = set_nonblocking(c);
-                        slots.set_kind(c, KIND_LBCONN);
-                        let _ = ep.add(c, EPOLLIN);
-                    }
+            dispatch(ev.u64 as Fd, &mut ctx);
+        }
+        // Optional bounded busy-poll: after a wakeup, keep the thread hot for a
+        // few µs to catch back-to-back requests without paying another sleep.
+        if spin_us > 0 {
+            let start = Instant::now();
+            while (start.elapsed().as_micros() as u64) < spin_us {
+                let m = ep.wait(&mut events, 0)?;
+                if m == 0 {
+                    continue;
                 }
-                KIND_LBCONN => {
-                    let mut fds = Vec::new();
-                    let mut closed = false;
-                    // Drain all pending passed fds.
-                    loop {
-                        let before = fds.len();
-                        if recv_fds(fd, &mut fds, &mut closed).is_err() {
-                            closed = true;
-                            break;
-                        }
-                        if closed || fds.len() == before {
-                            break;
-                        }
-                    }
-                    for cfd in fds {
-                        let _ = set_nonblocking(cfd);
-                        set_tcp_nodelay(cfd);
-                        slots.set_kind(cfd, KIND_CLIENT);
-                        if ep.add(cfd, EPOLLIN).is_err() {
-                            close(cfd);
-                            slots.clear(cfd);
-                        }
-                    }
-                    if closed {
-                        ep.del(fd);
-                        close(fd);
-                        slots.clear(fd);
-                    }
+                for ev in &events[..m] {
+                    dispatch(ev.u64 as Fd, &mut ctx);
                 }
-                KIND_CLIENT => {
-                    if !serve_client(fd, &ep, &mut slots, &mut rbuf, index, responses) {
-                        ep.del(fd);
-                        close(fd);
-                        slots.clear(fd);
-                    }
-                }
-                _ => {}
             }
         }
     }
 }
 
+fn dispatch(fd: Fd, ctx: &mut Ctx) {
+    match ctx.slots.kind(fd) {
+        KIND_LISTENER => {
+            while let Ok(Some(c)) = accept(ctx.listener) {
+                let _ = set_nonblocking(c);
+                ctx.slots.set_kind(c, KIND_LBCONN);
+                let _ = ctx.ep.add(c, EPOLLIN);
+            }
+        }
+        KIND_LBCONN => {
+            let mut fds = Vec::new();
+            let mut closed = false;
+            loop {
+                let before = fds.len();
+                if recv_fds(fd, &mut fds, &mut closed).is_err() {
+                    closed = true;
+                    break;
+                }
+                if closed || fds.len() == before {
+                    break;
+                }
+            }
+            for cfd in fds {
+                let _ = set_nonblocking(cfd);
+                set_tcp_nodelay(cfd);
+                ctx.slots.set_kind(cfd, KIND_CLIENT);
+                if ctx.ep.add(cfd, EPOLLIN).is_err() {
+                    close(cfd);
+                    ctx.slots.clear(cfd);
+                }
+            }
+            if closed {
+                ctx.ep.del(fd);
+                close(fd);
+                ctx.slots.clear(fd);
+            }
+        }
+        KIND_CLIENT => {
+            if !serve_client(fd, ctx) {
+                ctx.ep.del(fd);
+                close(fd);
+                ctx.slots.clear(fd);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Returns false if the connection should be closed.
-fn serve_client(
-    fd: Fd,
-    _ep: &Epoll,
-    slots: &mut Slots,
-    rbuf: &mut [u8],
-    index: &IndexReader,
-    responses: &Responses,
-) -> bool {
-    // Drain the socket.
-    loop {
-        match read(fd, rbuf) {
-            Ok(Some(0)) => return false, // peer closed
-            Ok(Some(n)) => {
-                slots.ensure(fd);
-                slots.v[fd as usize].buf.extend_from_slice(&rbuf[..n]);
-                if n < rbuf.len() {
-                    break; // socket drained
-                }
-            }
-            Ok(None) => break, // EAGAIN
-            Err(_) => return false,
-        }
+fn serve_client(fd: Fd, ctx: &mut Ctx) -> bool {
+    let n = match read(fd, &mut ctx.rbuf) {
+        Ok(Some(0)) => return false, // peer closed
+        Ok(Some(n)) => n,
+        Ok(None) => return true, // EAGAIN
+        Err(_) => return false,
+    };
+
+    let buf_was_empty = ctx.slots.v[fd as usize].buf.is_empty();
+    if !buf_was_empty {
+        ctx.slots.v[fd as usize].buf.extend_from_slice(&ctx.rbuf[..n]);
     }
 
-    // Process every complete request currently buffered.
+    let mut consumed = 0usize;
+    let mut close_after = false;
     loop {
-        let (resp_kind, consumed) = {
-            let buf = &slots.v[fd as usize].buf;
-            match http::parse(buf) {
-                None => break,
-                Some((Req::Ready, c)) => (0u8, c),
-                Some((Req::Other, c)) => (1u8, c),
-                Some((Req::Fraud { body, len }, c)) => {
-                    let count = match parse_payload(&buf[body..body + len]) {
-                        Some(p) => index.fraud_count(&vectorize_q(&p)),
-                        None => 0,
-                    };
-                    (2u8 + count, c)
-                }
-            }
+        // `work` is either the fresh read (common, zero-copy) or the carried-over
+        // partial buffer.
+        let work: &[u8] = if buf_was_empty {
+            &ctx.rbuf[..n]
+        } else {
+            &ctx.slots.v[fd as usize].buf
+        };
+        let slice = &work[consumed..];
+        let (req, c) = match http::parse(slice) {
+            None => break,
+            Some(x) => x,
         };
 
-        let resp: &[u8] = match resp_kind {
-            0 => &responses.ready,
-            1 => &responses.not_found,
-            other => responses.for_fraud_count(other - 2),
+        let t0 = Instant::now();
+        let mut record = true;
+        let ok = match req {
+            Req::Ready => write_all(fd, &ctx.responses.ready).is_ok(),
+            Req::Other => write_all(fd, &ctx.responses.not_found).is_ok(),
+            Req::Stats => {
+                record = false;
+                let body = format_stats(&ctx.hist);
+                write_all(fd, &body).is_ok()
+            }
+            Req::Fraud { body, len } => {
+                let count = match parse_payload(&slice[body..body + len]) {
+                    Some(p) => ctx.index.fraud_count(&vectorize_q(&p)),
+                    None => 0,
+                };
+                write_all(fd, ctx.responses.for_fraud_count(count)).is_ok()
+            }
         };
-        if write_all(fd, resp).is_err() {
-            return false;
+        if record {
+            let us = t0.elapsed().as_micros() as usize;
+            ctx.hist[us.min(HBUCKETS - 1)] += 1;
         }
-        slots.v[fd as usize].buf.drain(0..consumed);
+        if !ok {
+            close_after = true;
+            break;
+        }
+        consumed += c;
     }
-    true
+
+    // Reconcile the per-connection buffer with what we consumed.
+    if buf_was_empty {
+        if consumed < n {
+            let rest = ctx.rbuf[consumed..n].to_vec();
+            ctx.slots.v[fd as usize].buf.extend_from_slice(&rest);
+        }
+    } else {
+        ctx.slots.v[fd as usize].buf.drain(0..consumed);
+    }
+
+    !close_after
+}
+
+fn format_stats(hist: &[u64]) -> Vec<u8> {
+    let total: u64 = hist.iter().sum();
+    let pct = |p: f64| -> usize {
+        if total == 0 {
+            return 0;
+        }
+        let target = (total as f64 * p).ceil() as u64;
+        let mut cum = 0u64;
+        for (us, &c) in hist.iter().enumerate() {
+            cum += c;
+            if cum >= target {
+                return us;
+            }
+        }
+        hist.len() - 1
+    };
+    let max = hist.iter().rposition(|&c| c > 0).unwrap_or(0);
+    let body = format!(
+        "server-side request handling (parse+search+write), microseconds\ncount={}\np50={} p90={} p99={} p99.9={} max={}\n",
+        total,
+        pct(0.50),
+        pct(0.90),
+        pct(0.99),
+        pct(0.999),
+        max
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes()
 }

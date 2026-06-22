@@ -85,6 +85,9 @@ jobs:
           export default function () { http.post('http://localhost:9999/fraud-score', bodies[(Math.random()*bodies.length)|0], params); }
           JS
           "$K6" run /tmp/load.js
+          echo "=== server-side self-measured handling time (x86, AVX2) ==="
+          curl -s http://localhost:9999/stats
+          curl -s http://localhost:9999/stats
 
       - name: Tear down
         if: always()
