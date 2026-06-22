@@ -1,0 +1,7 @@
+{
+  "participants": ["mmdsza"],
+  "social": ["https://github.com/mmdsza"],
+  "source-code-repo": "https://github.com/mmdsza/detecta-fraude-rinha2026",
+  "stack": ["rust", "partitioned kd-tree", "scm_rights", "epoll", "avx2", "hugepages"],
+  "open_to_work": false
+}
